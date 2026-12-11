@@ -1,57 +1,73 @@
-import asyncio
+import base64
 import html
-import logging
+import json
 import os
-import sqlite3
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-load_dotenv()
-
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_REPO = os.getenv("GITHUB_REPO", "").strip()
+if not GITHUB_REPO:
+    owner = os.getenv("VERCEL_GIT_REPO_OWNER", "").strip()
+    slug = os.getenv("VERCEL_GIT_REPO_SLUG", "").strip()
+    if owner and slug:
+        GITHUB_REPO = f"{owner}/{slug}"
+
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
 CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "").strip().lstrip("@")
 SITE_TITLE = os.getenv("SITE_TITLE", "Блокнот сумасшедшего").strip()
 SITE_SUBTITLE = os.getenv("SITE_SUBTITLE", "Стихи и заметки из Telegram-канала").strip()
-DB_PATH = Path(os.getenv("DB_PATH", "poems.db"))
+DATA_FILE = "poems.json"
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-logger = logging.getLogger("poetry_site")
+app = FastAPI(title=SITE_TITLE)
 
 
-def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+def github_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    return headers
 
 
-def init_db() -> None:
-    with get_conn() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS poems (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tg_chat_id INTEGER,
-                tg_message_id INTEGER,
-                title TEXT NOT NULL,
-                body TEXT NOT NULL,
-                published_at TEXT NOT NULL,
-                updated_at TEXT,
-                UNIQUE(tg_chat_id, tg_message_id)
-            )
-            """
-        )
-        conn.commit()
+async def load_poems_from_github() -> tuple[list[dict[str, Any]], Optional[str]]:
+    if not GITHUB_REPO:
+        return [], None
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{DATA_FILE}"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(url, headers=github_headers())
+        if resp.status_code == 404:
+            return [], None
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_b64 = payload.get("content", "")
+        decoded = base64.b64decode(raw_b64).decode("utf-8") if raw_b64 else "[]"
+        poems = json.loads(decoded) if decoded.strip() else []
+        return poems, payload.get("sha")
+
+
+async def save_poems_to_github(poems: list[dict[str, Any]], sha: Optional[str]) -> None:
+    if not GITHUB_REPO or not GITHUB_TOKEN:
+        raise RuntimeError("GITHUB_REPO or GITHUB_TOKEN is not configured")
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{DATA_FILE}"
+    content_str = json.dumps(poems, ensure_ascii=False, indent=2)
+    encoded = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
+    body: dict[str, Any] = {
+        "message": "Update poems.json from Telegram bot",
+        "content": encoded,
+    }
+    if sha:
+        body["sha"] = sha
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.put(url, headers=github_headers(), json=body)
+        resp.raise_for_status()
 
 
 def extract_title_and_body(raw_text: str) -> tuple[str, str]:
@@ -64,12 +80,24 @@ def extract_title_and_body(raw_text: str) -> tuple[str, str]:
     return title, raw_text.strip()
 
 
-def upsert_poem(
+async def send_tg_message(chat_id: int, text: str) -> None:
+    if not BOT_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            await client.post(url, json={"chat_id": chat_id, "text": text})
+        except Exception:
+            pass
+
+
+async def upsert_poem_in_github(
     tg_chat_id: int,
     tg_message_id: int,
     raw_text: str,
     unix_ts: Optional[int] = None,
 ) -> tuple[int, bool]:
+    poems, sha = await load_poems_from_github()
     title, body = extract_title_and_body(raw_text)
     dt = (
         datetime.fromtimestamp(unix_ts, tz=timezone.utc)
@@ -77,189 +105,147 @@ def upsert_poem(
         else datetime.now(tz=timezone.utc)
     )
     iso_time = dt.strftime("%Y-%m-%d %H:%M UTC")
-    now_iso = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    with get_conn() as conn:
-        existing = conn.execute(
-            "SELECT id FROM poems WHERE tg_chat_id = ? AND tg_message_id = ?",
-            (tg_chat_id, tg_message_id),
-        ).fetchone()
-        if existing:
-            conn.execute(
-                "UPDATE poems SET title = ?, body = ?, updated_at = ? WHERE id = ?",
-                (title, body, now_iso, existing["id"]),
-            )
-            conn.commit()
-            return int(existing["id"]), False
+    for p in poems:
+        if p.get("tg_chat_id") == tg_chat_id and p.get("tg_message_id") == tg_message_id:
+            p["title"] = title
+            p["body"] = body
+            p["updated_at"] = now_iso
+            await save_poems_to_github(poems, sha)
+            return int(p["id"]), False
 
-        cur = conn.execute(
-            """
-            INSERT INTO poems (tg_chat_id, tg_message_id, title, body, published_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (tg_chat_id, tg_message_id, title, body, iso_time),
-        )
-        conn.commit()
-        return int(cur.lastrowid), True
-
-
-def delete_poem_by_id(poem_id: int) -> bool:
-    with get_conn() as conn:
-        cur = conn.execute("DELETE FROM poems WHERE id = ?", (poem_id,))
-        conn.commit()
-        return cur.rowcount > 0
+    next_id = max((int(p.get("id", 0)) for p in poems), default=0) + 1
+    poems.append(
+        {
+            "id": next_id,
+            "tg_chat_id": tg_chat_id,
+            "tg_message_id": tg_message_id,
+            "title": title,
+            "body": body,
+            "published_at": iso_time,
+            "updated_at": None,
+        }
+    )
+    await save_poems_to_github(poems, sha)
+    return next_id, True
 
 
-async def send_tg_message(client: httpx.AsyncClient, chat_id: int, text: str) -> None:
-    if not BOT_TOKEN:
-        return
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    try:
-        await client.post(url, json={"chat_id": chat_id, "text": text}, timeout=15.0)
-    except Exception as exc:
-        logger.warning("Failed to send Telegram reply: %s", exc)
+@app.post("/api/webhook")
+async def telegram_webhook(request: Request):
+    update = await request.json()
 
-
-async def handle_update(client: httpx.AsyncClient, update: dict) -> None:
-    # 1. New or edited post in a channel where the bot is an admin
+    # 1. Channel post or edit
     post = update.get("channel_post") or update.get("edited_channel_post")
     if post:
         chat = post.get("chat", {})
         chat_id = chat.get("id")
         chat_username = (chat.get("username") or "").lstrip("@")
         if CHANNEL_USERNAME and chat_username.lower() != CHANNEL_USERNAME.lower():
-            return
+            return {"ok": True}
         text = post.get("text") or post.get("caption")
-        if not text or not chat_id:
-            return
-        poem_id, created = upsert_poem(
-            tg_chat_id=chat_id,
-            tg_message_id=post["message_id"],
-            raw_text=text,
-            unix_ts=post.get("date"),
-        )
-        action = "Added" if created else "Updated"
-        logger.info("%s poem #%s from channel %s", action, poem_id, chat_username or chat_id)
-        return
+        if text and chat_id:
+            await upsert_poem_in_github(
+                tg_chat_id=chat_id,
+                tg_message_id=post["message_id"],
+                raw_text=text,
+                unix_ts=post.get("date"),
+            )
+        return {"ok": True}
 
-    # 2. Direct or forwarded message in private chat with the bot
+    # 2. Private message or forwarded post
     msg = update.get("message")
     if not msg:
-        return
+        return {"ok": True}
     chat = msg.get("chat", {})
     if chat.get("type") != "private":
-        return
+        return {"ok": True}
 
-    sender_id = str(msg.get("from", {}).get("id", ""))
     chat_id = chat.get("id")
+    sender_id = str(msg.get("from", {}).get("id", ""))
     if ADMIN_USER_ID and sender_id != ADMIN_USER_ID:
-        await send_tg_message(client, chat_id, "Доступ закрыт: бот принимает стихи только от владельца.")
-        return
+        await send_tg_message(chat_id, "Доступ закрыт: бот принимает стихи только от владельца.")
+        return {"ok": True}
 
     text = (msg.get("text") or msg.get("caption") or "").strip()
     if not text:
-        await send_tg_message(client, chat_id, "Пришлите текст стихотворения или перешлите пост из канала.")
-        return
+        await send_tg_message(chat_id, "Пришлите текст стихотворения или перешлите пост из канала.")
+        return {"ok": True}
 
     if text.startswith("/start") or text.startswith("/help"):
         await send_tg_message(
-            client,
             chat_id,
-            "Бот готов к работе.\n\n"
-            "• Добавьте меня администратором в ваш канал — новые посты будут попадать на сайт автоматически.\n"
-            "• Перешлите мне любой старый пост или отправьте текст стиха — он сразу появится на сайте.\n"
-            "• Команды: /stats (количество стихов), /delete <id> (удалить стих по номеру).",
+            "Бот подключён к сайту!\n\n"
+            "• Добавьте меня администратором в ваш канал — новые посты будут появляться на сайте сами.\n"
+            "• Перешлите старый пост сюда в личку — я сразу добавлю его на сайт.\n"
+            "• /stats — сколько стихов на сайте\n"
+            "• /delete <id> — удалить стих по номеру",
         )
-        return
+        return {"ok": True}
 
     if text.startswith("/stats"):
-        with get_conn() as conn:
-            total = conn.execute("SELECT COUNT(*) AS cnt FROM poems").fetchone()["cnt"]
-        await send_tg_message(client, chat_id, f"Сейчас на сайте опубликовано стихов: {total}.")
-        return
+        poems, _ = await load_poems_from_github()
+        await send_tg_message(chat_id, f"Сейчас на сайте стихов: {len(poems)}.")
+        return {"ok": True}
 
     if text.startswith("/delete"):
         parts = text.split(maxsplit=1)
         if len(parts) < 2 or not parts[1].isdigit():
-            await send_tg_message(client, chat_id, "Использование: /delete <id>")
-            return
-        poem_id = int(parts[1])
-        if delete_poem_by_id(poem_id):
-            await send_tg_message(client, chat_id, f"Стих #{poem_id} удалён с сайта.")
+            await send_tg_message(chat_id, "Использование: /delete <id>")
+            return {"ok": True}
+        target_id = int(parts[1])
+        poems, sha = await load_poems_from_github()
+        new_poems = [p for p in poems if int(p.get("id", -1)) != target_id]
+        if len(new_poems) == len(poems):
+            await send_tg_message(chat_id, f"Стих #{target_id} не найден.")
         else:
-            await send_tg_message(client, chat_id, f"Стих #{poem_id} не найден.")
-        return
+            await save_poems_to_github(new_poems, sha)
+            await send_tg_message(chat_id, f"Стих #{target_id} удалён с сайта.")
+        return {"ok": True}
 
-    poem_id, created = upsert_poem(
+    poem_id, created = await upsert_poem_in_github(
         tg_chat_id=chat_id,
         tg_message_id=msg["message_id"],
         raw_text=text,
         unix_ts=msg.get("forward_date") or msg.get("date"),
     )
     status = "опубликован" if created else "обновлён"
-    await send_tg_message(client, chat_id, f"Готово! Стих #{poem_id} {status} на сайте.")
+    await send_tg_message(chat_id, f"Готово! Стих #{poem_id} {status} на сайте.")
+    return {"ok": True}
 
 
-async def telegram_polling_loop() -> None:
+@app.get("/setup")
+async def setup_webhook(request: Request):
     if not BOT_TOKEN:
-        logger.warning("BOT_TOKEN is not set. Website runs without Telegram polling.")
-        return
-
-    logger.info("Starting Telegram bot polling...")
-    offset = 0
-    base_url = f"https://api.telegram.org/bot{BOT_TOKEN}"
-    async with httpx.AsyncClient() as client:
-        while True:
-            try:
-                resp = await client.get(
-                    f"{base_url}/getUpdates",
-                    params={
-                        "offset": offset,
-                        "timeout": 25,
-                        "allowed_updates": '["message","channel_post","edited_channel_post"]',
-                    },
-                    timeout=35.0,
-                )
-                data = resp.json()
-                if data.get("ok"):
-                    for upd in data.get("result", []):
-                        offset = upd["update_id"] + 1
-                        await handle_update(client, upd)
-                else:
-                    logger.warning("Telegram API error: %s", data)
-                    await asyncio.sleep(5)
-            except asyncio.CancelledError:
-                logger.info("Telegram polling stopped.")
-                break
-            except Exception as exc:
-                logger.warning("Polling error: %s", exc)
-                await asyncio.sleep(5)
+        raise HTTPException(status_code=400, detail="Переменная BOT_TOKEN не задана")
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    if not host:
+        raise HTTPException(status_code=400, detail="Не удалось определить домен сайта")
+    webhook_url = f"https://{host}/api/webhook"
+    tg_url = f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            tg_url,
+            json={
+                "url": webhook_url,
+                "allowed_updates": ["message", "channel_post", "edited_channel_post"],
+            },
+        )
+        data = resp.json()
+    return {
+        "webhook_url": webhook_url,
+        "github_repo": GITHUB_REPO,
+        "telegram_response": data,
+    }
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    init_db()
-    task = asyncio.create_task(telegram_polling_loop())
-    try:
-        yield
-    finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-
-app = FastAPI(title=SITE_TITLE, lifespan=lifespan)
-
-
-def render_page(poems: list[sqlite3.Row], single: bool = False) -> str:
+def render_page(poems: list[dict[str, Any]], single: bool = False) -> str:
     cards_html = []
     for p in poems:
-        safe_title = html.escape(p["title"])
-        safe_body = html.escape(p["body"])
-        safe_date = html.escape(p["published_at"])
-        pid = p["id"]
+        safe_title = html.escape(str(p.get("title", "")))
+        safe_body = html.escape(str(p.get("body", "")))
+        safe_date = html.escape(str(p.get("published_at", "")))
+        pid = p.get("id")
         cards_html.append(
             f"""
             <article class="poem-card" id="poem-{pid}">
@@ -275,7 +261,7 @@ def render_page(poems: list[sqlite3.Row], single: bool = False) -> str:
 
     if not cards_html:
         cards_html.append(
-            '<p class="empty">Пока здесь нет стихов. Добавьте бота в канал или перешлите ему первый пост.</p>'
+            '<p class="empty">Пока здесь нет стихов. Перешлите первый пост боту или опубликуйте в канале.</p>'
         )
 
     back_link = '<p class="back"><a href="/">← Все стихи</a></p>' if single else ""
@@ -373,35 +359,23 @@ def render_page(poems: list[sqlite3.Row], single: bool = False) -> str:
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(limit: int = Query(default=100, ge=1, le=500)):
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM poems ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
-    return render_page(rows)
+async def index(limit: int = Query(default=100, ge=1, le=500)):
+    poems, _ = await load_poems_from_github()
+    poems_desc = list(reversed(poems))[:limit]
+    return render_page(poems_desc)
 
 
 @app.get("/poems/{poem_id}", response_class=HTMLResponse)
-def poem_detail(poem_id: int):
-    with get_conn() as conn:
-        row = conn.execute("SELECT * FROM poems WHERE id = ?", (poem_id,)).fetchone()
-    if not row:
+async def poem_detail(poem_id: int):
+    poems, _ = await load_poems_from_github()
+    found = next((p for p in poems if int(p.get("id", -1)) == poem_id), None)
+    if not found:
         raise HTTPException(status_code=404, detail="Стих не найден")
-    return render_page([row], single=True)
+    return render_page([found], single=True)
 
 
 @app.get("/api/poems", response_class=JSONResponse)
-def api_poems(limit: int = Query(default=100, ge=1, le=500)):
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, title, body, published_at, updated_at FROM poems ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    return {"count": len(rows), "poems": [dict(r) for r in rows]}
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False)
+async def api_poems(limit: int = Query(default=100, ge=1, le=500)):
+    poems, _ = await load_poems_from_github()
+    poems_desc = list(reversed(poems))[:limit]
+    return {"count": len(poems_desc), "poems": poems_desc}
